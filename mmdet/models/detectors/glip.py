@@ -122,7 +122,7 @@ def create_positive_map(tokenized,
     for j, tok_list in enumerate(tokens_positive):
         for (beg, end) in tok_list:
             try:
-                beg_pos = tokenized.char_to_token(beg)
+                beg_pos = tokenized.char_to_token(beg)   # refer huggingface explnation fr char_to_token function
                 end_pos = tokenized.char_to_token(end - 1)
             except Exception as e:
                 print('beg:', beg, 'end:', end)
@@ -130,7 +130,7 @@ def create_positive_map(tokenized,
                 raise e
             if beg_pos is None:
                 try:
-                    beg_pos = tokenized.char_to_token(beg + 1)
+                    beg_pos = tokenized.char_to_token(beg + 1)  # this method gives the index of token which contains the char at position beg+1. e.g if you tokenize "a tall building", and tokenized value is [a, tall, building] , then token index of t would be 1 the char index of t=2 and its corresponding token index is 1
                     if beg_pos is None:
                         beg_pos = tokenized.char_to_token(beg + 2)
                 except Exception:
@@ -147,7 +147,8 @@ def create_positive_map(tokenized,
 
             assert beg_pos is not None and end_pos is not None
             positive_map[j, beg_pos:end_pos + 1].fill_(1)
-    return positive_map / (positive_map.sum(-1)[:, None] + 1e-6)
+    #TODO do we need to normalize this? considering we are using sigmoid in loss.
+    return positive_map / (positive_map.sum(-1)[:, None] + 1e-6)   #  shape = num_object_in_image x num_text tokens (256). For each object we find the tokens. 
 
 
 def create_positive_map_label_to_token(positive_map: Tensor,

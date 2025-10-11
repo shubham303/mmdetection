@@ -105,6 +105,7 @@ class BertModel(BaseModel):
                  add_pooling_layer: bool = False,
                  num_layers_of_embedded: int = 1,
                  use_checkpoint: bool = False,
+                 visual_token: str = '*',
                  **kwargs) -> None:
 
         super().__init__(**kwargs)
@@ -134,6 +135,11 @@ class BertModel(BaseModel):
             self.special_tokens = self.tokenizer.convert_tokens_to_ids(
                 special_tokens_list)
 
+        # Visual token configuration
+        self.visual_token = visual_token
+        self.visual_token_id = self.tokenizer.convert_tokens_to_ids(
+            self.visual_token)
+
     def forward(self, captions: Sequence[str], **kwargs) -> dict:
         """Forward function."""
         device = next(self.language_backbone.parameters()).device
@@ -145,28 +151,60 @@ class BertModel(BaseModel):
             return_tensors='pt',
             truncation=True).to(device)
         input_ids = tokenized.input_ids
+
+        # Create visual token mask (bs, num_token)
+        visual_token_mask = (input_ids == self.visual_token_id)
+
         if self.use_sub_sentence_represent:
             attention_mask, position_ids = \
                 generate_masks_with_special_tokens_and_transfer_map(
                     tokenized, self.special_tokens)
             token_type_ids = tokenized['token_type_ids']
 
+            # Store original attention mask for later visual-text fusion
+            original_attention_mask = attention_mask.clone()
+
+            # Mask out visual tokens in attention mask for language model
+            # Visual tokens should not be attended by anyone during text encoding
+            # visual_token_mask: (bs, num_token)
+            # attention_mask: (bs, num_token, num_token)
+            visual_mask_row = visual_token_mask.unsqueeze(2)  # (bs, num_token, 1)
+            visual_mask_col = visual_token_mask.unsqueeze(1)  # (bs, 1, num_token)
+
+            # Mask out rows and columns for visual tokens
+            attention_mask_for_lm = attention_mask & ~visual_mask_row & ~visual_mask_col
+
+            # Allow self-attention for visual tokens
+            visual_mask_diag = visual_token_mask.unsqueeze(1) & visual_token_mask.unsqueeze(2)
+            visual_mask_diag = visual_mask_diag & torch.eye(
+                attention_mask.size(1), device=device, dtype=torch.bool).unsqueeze(0)
+            attention_mask_for_lm = attention_mask_for_lm | visual_mask_diag
+
         else:
-            attention_mask = tokenized.attention_mask
+            attention_mask_for_lm = tokenized.attention_mask
+            original_attention_mask = tokenized.attention_mask
             position_ids = None
             token_type_ids = None
 
         tokenizer_input = {
             'input_ids': input_ids,
-            'attention_mask': attention_mask,
+            'attention_mask': attention_mask_for_lm,
             'position_ids': position_ids,
             'token_type_ids': token_type_ids
         }
         language_dict_features = self.language_backbone(tokenizer_input)
+
+        # Return original attention mask for visual-text fusion
+        language_dict_features['masks'] = original_attention_mask
+
         if self.use_sub_sentence_represent:
             language_dict_features['position_ids'] = position_ids
             language_dict_features[
                 'text_token_mask'] = tokenized.attention_mask.bool()
+
+        # Add visual token mask to output
+        language_dict_features['visual_token_mask'] = visual_token_mask
+
         return language_dict_features
 
 

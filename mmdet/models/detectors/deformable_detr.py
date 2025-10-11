@@ -174,8 +174,8 @@ class DeformableDETR(DetectionTransformer):
             # values representing ignored positions, while
             # zero values means valid positions.
 
-            mlvl_masks = []
-            mlvl_pos_embeds = []
+            mlvl_masks = []   # we interpolate the mask to feature map shape for each level
+            mlvl_pos_embeds = []  # we compute 2d position embeding for each feature map
             for feat in mlvl_feats:
                 mlvl_masks.append(
                     F.interpolate(masks[None], size=feat.shape[-2:]).to(

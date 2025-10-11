@@ -91,6 +91,10 @@ ENV/
 env.bak/
 venv.bak/
 
+# uv
+.python-version
+uv.lock
+
 # Spyder project settings
 .spyderproject
 .spyproject
@@ -121,3 +125,9 @@ work_dirs/
 *.pth
 *.py~
 *.sh~
+runs/
+temp.py
+temp.md
+temp.txt
+explanation.txt
+FEW_SHOT_IMPLEMENTATION_SUMMARY.md

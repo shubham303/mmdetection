@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel", "torch"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mmdet"
+dynamic = ["version"]
+description = "OpenMMLab Detection Toolbox and Benchmark"
+readme = "README.md"
+license = {text = "Apache License 2.0"}
+requires-python = ">=3.11"
+dependencies = [
+    "matplotlib",
+    "numpy",
+    "pycocotools",
+    "scipy",
+    "shapely",
+    "six",
+    "terminaltables",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+multimodal = [
+    "diffusers",
+    "ftfy",
+    "nltk",
+    "opencv-python",
+    "panopticapi",
+    "pycocotools",
+    "regex",
+    "transformers",
+]
+
+[tool.setuptools.dynamic]
+version = {attr = "mmdet.version.__version__"}
+
+[tool.setuptools.packages.find]
+exclude = ["configs", "tools", "demo"]
+
+[tool.uv.sources]
+panopticapi = { git = "https://github.com/cocodataset/panopticapi.git" }

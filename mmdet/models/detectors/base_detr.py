@@ -234,8 +234,8 @@ class DetectionTransformer(BaseDetector, metaclass=ABCMeta):
             tuple[Tensor]: Tuple of feature maps from neck. Each feature map
             has shape (bs, dim, H, W).
         """
-        x = self.backbone(batch_inputs)
-        if self.with_neck:
+        x = self.backbone(batch_inputs) # retuns multiscale feature maps.
+        if self.with_neck:  # this converts number of channels to 256. for all feature maps.
             x = self.neck(x)
         return x
 
