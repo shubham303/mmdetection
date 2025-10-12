@@ -1,0 +1,193 @@
+# Project Implementation Plan
+
+Here's a properly structured breakdown of your tasks:
+
+## 1. Randomization of Label Token Usage
+
+Implement three modes for handling labels during training:
+
+### a) Text-only labels (✓ already implemented)
+- Use text tokens exclusively for certain labels
+
+### b) Visual-only labels
+- Use visual tokens exclusively for certain labels
+- Skip text encoding pipeline entirely for these instances
+
+### c) Mixed text and visual labels
+- Randomly combine text and visual tokens for the same label
+- Implement probability-based selection during data loading
+
+**Implementation approach:**
+- Add a `label_mode` parameter to data preprocessing
+- Modify the collate function to handle different token types
+- Ensure proper masking for each mode
+
+---
+
+## 2. Inference Script with User-Provided Bounding Boxes
+
+Create an inference script that accepts bounding boxes as input:
+
+```python
+# Example interface
+python inference.py \
+    --image path/to/image.jpg \
+    --bboxes "[[x1,y1,x2,y2], [x1,y1,x2,y2]]" \
+    --mode text  # or visual or both
+```
+
+**Features:**
+- Accept bbox coordinates in multiple formats (xyxy, xywh, cxcywh)
+- Support batch processing
+- Output predictions with confidence scores
+
+---
+
+## 3. Standalone HuggingFace Deployment Script
+
+Create a self-contained inference script suitable for HF Spaces:
+
+**Requirements:**
+- Single file or minimal dependencies
+- Support three modes: text-only, visual-only, or mixed prompts
+- Include model loading, preprocessing, and postprocessing
+- Add gradio interface for easy deployment
+- Handle edge cases gracefully
+
+---
+
+## 4. Transformer Code Analysis & Flash Attention Integration
+
+**Tasks:**
+- Audit `BiMultiHeadAttention` module
+- Replace with PyTorch native `nn.MultiheadAttention` (Flash Attention support)
+- Verify `DetrTransformerEncoderLayer` is being called
+- Profile attention operations to identify bottlenecks
+
+**Priority areas for Flash Attention:**
+- Encoder self-attention layers
+- Decoder self-attention and cross-attention
+- Any attention with long sequence lengths
+
+---
+
+## 5. Vision-Only Model (No Text Encoder)
+
+Train a baseline model without the text component:
+
+**Architecture changes:**
+- Remove language backbone entirely
+- Use only visual tokens from Swin-T backbone
+- Direct bbox prediction from visual features
+
+**Experiment plan:**
+1. Train on subset of COCO
+2. Evaluate detection performance
+3. If successful, upgrade backbone to:
+   - DINOv3
+   - InternImage
+   - Other stronger vision backbones
+
+---
+
+## 6. Architectural Improvements
+
+### a) Replace activations with SwiGLU
+- Swap GELU/ReLU activations in FFN layers
+- Expected improvement in model capacity
+
+### b) Implement RMSNorm
+- Replace LayerNorm with RMSNorm
+- Faster and more stable training
+
+### c) Add Flash Attention
+- See task #4 above
+
+### d) Implement Sub-sentence RoPE
+- Apply Rotary Position Embeddings at sub-sentence level
+- Better positional encoding for text tokens
+
+---
+
+## 7. Training Configuration Issues
+
+### Understanding the checkpoint loading messages:
+
+```
+size mismatch for dn_query_generator.label_embedding.weight: 
+  - Checkpoint: torch.Size([256, 256])
+  - Current model: torch.Size([2, 256])
+```
+
+**Issue:** Your model expects only 2 label embeddings (likely pos/neg or fg/bg), but the pretrained checkpoint has 256.
+
+**Solution:** Either:
+- Resize embedding layer to match checkpoint
+- Initialize from scratch for this layer
+- Adjust your model's `num_classes` configuration
+
+```
+unexpected key: language_model.language_backbone.body.model.embeddings.position_ids
+```
+
+**Issue:** Pretrained model has position_ids that your model doesn't use.
+
+**Solution:** Safe to ignore or filter during loading.
+
+```
+missing keys: feature_map_proj.weight, feature_map_proj.bias
+```
+
+**Issue:** Your model has new layers not in pretrained checkpoint.
+
+**Solution:** These will be randomly initialized - expected behavior.
+
+---
+
+## 8. Infrastructure Setup
+
+### a) DeepSpeed Integration
+- Add DeepSpeed config file (ZeRO stage 2 or 3)
+- Modify training script to use DeepSpeed launcher
+- Configure gradient accumulation and mixed precision
+
+### b) Weights & Biases Integration
+```python
+wandb.init(
+    project="grounding-dino-experiments",
+    config=cfg,
+    name=run_name
+)
+```
+
+### c) Base Configuration
+Use: `configs/grounding_dino/grounding_dino_swin-t_finetune_16xb2_1x_coco.py`
+
+### d) Torch Compile
+```python
+model = torch.compile(model, mode='max-autotune')
+```
+
+---
+
+## 9. Code Review TODOs
+
+### High Priority:
+1. **`RandomSamplingNegPos` class** - Study negative/positive sampling strategy
+2. **`DetrTransformerEncoderLayer`** - Verify it's being called in forward pass
+3. **`BiMultiHeadAttention`** - Replace with Flash Attention-enabled version
+4. **`--auto-scale-lr`** - Understand learning rate scaling logic (likely scales LR based on batch size)
+
+---
+
+## Recommended Implementation Order:
+
+1. **First:** Fix checkpoint loading issues (#7)
+2. **Second:** Set up infrastructure (DeepSpeed, WandB) (#8)
+3. **Third:** Implement inference scripts (#2, #3)
+4. **Fourth:** Add Flash Attention (#4)
+5. **Fifth:** Implement label randomization (#1)
+6. **Sixth:** Train vision-only baseline (#5)
+7. **Seventh:** Add architectural improvements (#6)
+
+Would you like me to help you implement any specific component from this plan?

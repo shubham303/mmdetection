@@ -10,11 +10,10 @@ lang_model_name = 'bert-base-uncased'
 model = dict(
     type='FewShotGroundingDINO',
     # Few-shot specific parameters
-    max_exemplars_per_object=10,
+    max_exemplars_per_object=5,
     sampling_rate=0.3,
-    roi_size=7,
     visual_embed_dim=256,
-    num_outs=4,
+    num_outs=4,   # should be the same as neck.num_outs
     # Standard Grounding DINO parameters
     num_queries=900,
     with_box_refine=True,

@@ -5,7 +5,7 @@ from typing import Union
 import torch
 from torch import Tensor
 from torch import nn
-
+import random
 from mmdet.registry import MODELS
 from mmdet.structures import SampleList
 from .grounding_dino import GroundingDINO
@@ -26,22 +26,53 @@ class FewShotGroundingDINO(GroundingDINO):
 
     def __init__(self,
                  *args,
-                 max_exemplars_per_label: int = 10,
+                 max_exemplars_per_object: int = 5,
+                 sampling_rate: float = 0.3,
+                 visual_embed_dim: int = 256,
+                 num_outs: int = 4,
+                 text_dropout_rate: float = 0.0,
+                 visual_only_rate: float = 0.0,
                  **kwargs) -> None:
         """
         Args:
-            max_exemplars_per_label: Maximum number of exemplars to use per label
+            max_exemplars_per_object: Maximum number of exemplars to use per object/label
+            sampling_rate: Sampling rate for selecting exemplars (0.0 to 1.0)
+            visual_embed_dim: Dimension of visual embeddings
+            num_outs: Number of feature map outputs from neck
+            text_dropout_rate: Probability of removing text labels that are not in GT (0.0 to 1.0)
+            visual_only_rate: Probability of making a label visual-only (asterisks only) (0.0 to 1.0)
             *args, **kwargs: Arguments passed to parent GroundingDINO class
         """
+        self.max_exemplars_per_object = max_exemplars_per_object
+        self.sampling_rate = sampling_rate
+        self.visual_embed_dim = visual_embed_dim
+        self.num_outs = num_outs
+        self.text_dropout_rate = text_dropout_rate
+        self.visual_only_rate = visual_only_rate
         super().__init__(*args, **kwargs)
-        self.max_exemplars_per_label = max_exemplars_per_label
 
+    def _init_layers(self) -> None:
+        """Initialize layers for FewShotGroundingDINO."""
+        # Initialize parent layers first
+        super()._init_layers()
+
+        # Initialize few-shot specific layers
         # Projection layer to combine multi-level features
         self.feature_map_proj = nn.Conv2d(
-            256 * 4,
-            256,
+            self.visual_embed_dim * self.num_outs,
+            self.visual_embed_dim,
             kernel_size=1
         )
+
+    def init_weights(self) -> None:
+        """Initialize weights for FewShotGroundingDINO."""
+        # Initialize parent weights first
+        super().init_weights()
+
+        # Initialize few-shot specific weights
+        # Xavier uniform initialization for feature projection layer
+        nn.init.xavier_uniform_(self.feature_map_proj.weight)
+        nn.init.constant_(self.feature_map_proj.bias, 0)
 
     def loss(self,
              batch_inputs: Tensor,
@@ -61,7 +92,7 @@ class FewShotGroundingDINO(GroundingDINO):
 
          # Determine how many exemplars to use per label
         batch_exemplar_counts = self.determine_number_of_exemplar_tokens_to_use(
-            batch_data_samples, self.max_exemplars_per_label
+            batch_data_samples, self.max_exemplars_per_object, training=True
         )
 
         # Append * placeholders to text prompts BEFORE computing positive maps
@@ -138,7 +169,7 @@ class FewShotGroundingDINO(GroundingDINO):
 
         # Extract visual exemplar embeddings using ROI pooling
         batch_exemplars = self.extract_exemplar_tokens(
-            combined_feature, batch_data_samples, batch_exemplar_counts
+            combined_feature, batch_data_samples, batch_exemplar_counts, training=True
         )
 
 
@@ -168,9 +199,210 @@ class FewShotGroundingDINO(GroundingDINO):
 
         return losses
 
+    def predict(self,
+                batch_inputs: Tensor,
+                batch_data_samples: SampleList,
+                rescale: bool = True) -> SampleList:
+        """Predict results with visual exemplar support.
+
+        Args:
+            batch_inputs: Input images (B, C, H, W)
+            batch_data_samples: List of data samples containing GT instances and text prompts
+            rescale: Whether to rescale the results to original image size
+
+        Returns:
+            List of data samples with predicted instances
+        """
+        text_prompts = [
+            data_samples.text for data_samples in batch_data_samples
+        ]
+
+        # Determine how many exemplars to use per label
+        batch_exemplar_counts = self.determine_number_of_exemplar_tokens_to_use(
+            batch_data_samples, self.max_exemplars_per_object, training=False
+        )
+
+        # Append * placeholders to text prompts
+        text_prompts = self.append_visual_token_placeholders_to_text_prompts(
+            text_prompts, batch_exemplar_counts
+        )
+
+        # Process text prompts and create token positive maps
+        tokens_positive_list = []
+        tokenized_list = []
+        token_positive_maps = []
+
+        if 'tokens_positive' in batch_data_samples[0]:
+            # Use pre-defined tokens_positive
+            tokens_positive = [
+                data_samples.tokens_positive
+                for data_samples in batch_data_samples
+            ]
+            gt_labels = [
+                data_samples.gt_instances.labels
+                for data_samples in batch_data_samples
+            ]
+
+            for token_positive, text_prompt, gt_label in zip(
+                    tokens_positive, text_prompts, gt_labels):
+                tokenized = self.language_model.tokenizer(
+                    [text_prompt],
+                    padding='max_length'
+                    if self.language_model.pad_to_max else 'longest',
+                    return_tensors='pt')
+                new_tokens_positive = [
+                    token_positive[label.item()] for label in gt_label
+                ]
+                positive_map_label_to_token, positive_map = self.get_positive_map(
+                    tokenized, new_tokens_positive)
+                token_positive_maps.append(positive_map_label_to_token)
+                tokens_positive_list.append(token_positive)
+                tokenized_list.append(tokenized)
+            new_text_prompts = text_prompts
+        else:
+            # Generate tokens_positive from text prompts
+            new_text_prompts = []
+            for text_prompt in text_prompts:
+                tokenized, caption_string, tokens_positive, _ = \
+                    self.get_tokens_and_prompts(text_prompt, True)
+                positive_map_label_to_token, positive_map = self.get_positive_map(
+                    tokenized, tokens_positive)
+                token_positive_maps.append(positive_map_label_to_token)
+                tokens_positive_list.append(tokens_positive)
+                tokenized_list.append(tokenized)
+                new_text_prompts.append(caption_string)
+
+        # Get text embeddings
+        text_dict = self.language_model(new_text_prompts)
+        if self.text_feat_map is not None:
+            text_dict['embedded'] = self.text_feat_map(text_dict['embedded'])
+
+        # Extract visual features
+        if self.use_autocast:
+            from mmengine.runner.amp import autocast
+            with autocast(enabled=True):
+                visual_features = self.extract_feat(batch_inputs)
+        else:
+            visual_features = self.extract_feat(batch_inputs)
+
+        # Combine multi-level features
+        combined_feature = self.combine_features(visual_features)
+
+        # Extract visual exemplar embeddings using ROI pooling
+        batch_exemplars = self.extract_exemplar_tokens(
+            combined_feature, batch_data_samples, batch_exemplar_counts, training=False
+        )
+
+        # Replace * token embeddings with visual exemplar embeddings
+        text_dict = self.replace_visual_token_placeholders_with_exemplar_embeddings(
+            text_dict, batch_exemplars, text_prompts, tokens_positive_list, tokenized_list
+        )
+
+        # Assign token positive maps to data samples
+        for i, data_samples in enumerate(batch_data_samples):
+            data_samples.token_positive_map = token_positive_maps[i]
+
+        # Forward through transformer
+        head_inputs_dict = self.forward_transformer(
+            visual_features, text_dict, batch_data_samples
+        )
+
+        # Predict instances
+        results_list = self.bbox_head.predict(
+            **head_inputs_dict,
+            rescale=rescale,
+            batch_data_samples=batch_data_samples
+        )
+
+        # Get entities for label names
+        entities = []
+        for text_prompt in text_prompts:
+            # Remove * characters to get clean entity names
+            entity_names = [label.replace('*', '') for label in text_prompt]
+            entities.append(entity_names)
+
+        # Assign predictions to data samples with label names
+        for data_sample, pred_instances, entity in zip(
+                batch_data_samples, results_list, entities):
+            if len(pred_instances) > 0:
+                label_names = []
+                for labels in pred_instances.labels:
+                    if labels >= len(entity):
+                        label_names.append('unobject')
+                    else:
+                        label_names.append(entity[labels])
+                # for visualization
+                pred_instances.label_names = label_names
+            data_sample.pred_instances = pred_instances
+
+        return batch_data_samples
+
     # =========================================================================
     # Few-Shot Specific Methods
     # =========================================================================
+
+    def randomize_text_prompts_for_training(
+        self,
+        text_prompts: list[tuple[str]],
+        gt_labels: list[Tensor]
+    ) -> tuple[list[tuple[str]], list[dict[int, int]]]:
+        """Randomize text prompts during training for data augmentation.
+
+        This function performs two types of randomization:
+        1. Text dropout: Remove labels that are NOT in the ground truth
+        2. Visual-only: Replace some label text with only asterisks (visual exemplars only)
+
+        Args:
+            text_prompts: List of text prompt tuples, one per sample (e.g., [('cat**', 'dog*', ...)])
+            gt_labels: List of ground truth label tensors, one per sample
+
+        Returns:
+            - randomized_text_prompts: Modified text prompts
+            - label_mappings: List of dicts mapping original label indices to new indices
+                             (needed because removing labels changes indices)
+        """
+        randomized_text_prompts = []
+        label_mappings = []
+
+        for text_prompt, gt_label in zip(text_prompts, gt_labels):
+            # Get unique GT labels for this sample
+            gt_label_set = set(gt_label.tolist())
+
+            # Build new text prompt and mapping
+            new_text_prompt = []
+            old_to_new_mapping = {}
+
+            for old_idx, label_text in enumerate(text_prompt):
+                is_in_gt = old_idx in gt_label_set
+
+                if not is_in_gt:
+                    # Label NOT in GT: randomly drop it with text_dropout_rate
+                    if random.random() < self.text_dropout_rate:
+                        # Skip this label (remove from text prompt)
+                        continue
+
+                # Label is kept - decide if it should be visual-only
+                if is_in_gt and random.random() < self.visual_only_rate:
+                    # Make it visual-only: extract only asterisks
+                    asterisks = ''.join([c for c in label_text if c == '*'])
+                    if asterisks:  # Only if there are asterisks
+                        new_label_text = asterisks
+                    else:
+                        # If no asterisks, keep original (can't make it visual-only)
+                        new_label_text = label_text
+                else:
+                    # Keep original label text
+                    new_label_text = label_text
+
+                # Add to new prompt and create mapping
+                new_idx = len(new_text_prompt)
+                old_to_new_mapping[old_idx] = new_idx
+                new_text_prompt.append(new_label_text)
+
+            randomized_text_prompts.append(tuple(new_text_prompt))
+            label_mappings.append(old_to_new_mapping)
+
+        return randomized_text_prompts, label_mappings
 
     def combine_features(self, mlvl_feats: list[Tensor]) -> Tensor:
         """Combine multi-level features into a unified feature map.
@@ -260,16 +492,14 @@ class FewShotGroundingDINO(GroundingDINO):
                     # Get the token index for this character position
                     # Note: tokenized is for single sample, so we use batch_index=0
                     token_idx = tokenized.char_to_token(0, char_pos)
-                    if token_idx is not None:
-                        visual_token_positions.append(token_idx)
+                    visual_token_positions.append(token_idx)
 
                 # Replace * token embeddings with visual exemplar embeddings
-                if label_idx in exemplars and len(visual_token_positions) > 0:
-                    exemplar_embeddings = exemplars[label_idx]['embedding']  # (num_exemplars, embed_dim)
+                
+                exemplar_embeddings = exemplars[label_idx]['embedding']  # (num_exemplars, embed_dim)
 
-                    for i, token_pos in enumerate(visual_token_positions):
-                        if i < exemplar_embeddings.size(0):
-                            embedded[batch_idx, token_pos] = exemplar_embeddings[i]
+                for i, token_pos in enumerate(visual_token_positions):
+                    embedded[batch_idx, token_pos] = exemplar_embeddings[i]
 
         new_text_dict['embedded'] = embedded
         return new_text_dict
@@ -296,14 +526,14 @@ class FewShotGroundingDINO(GroundingDINO):
         exemplar_features = roi_align(
             combined_features,
             boxes=exemplars,
-            output_size=(1, 1),
+            output_size=(1,1),
             spatial_scale=spatial_scale,
             aligned=True
-        ).squeeze()  # (batch_size, num_exemplars, C)
+        ).squeeze() 
 
         return exemplar_features
 
-    def extract_exemplar_tokens(self, visual_features, batch_data_samples: SampleList, batch_exemplar_counts: list[dict]):
+    def extract_exemplar_tokens(self, visual_features, batch_data_samples: SampleList, batch_exemplar_counts: list[dict], training: bool = False):
         """
         Use roi_align to extract exemplar tokens from visual features.
 
@@ -311,111 +541,97 @@ class FewShotGroundingDINO(GroundingDINO):
             visual_features: (B, C, H, W) - feature map from backbone/FPN
             batch_data_samples: List of data samples containing ground truth instances
             batch_exemplar_counts: List of dicts (one per sample), each dict maps label -> num_tokens_to_use
+            training: Whether in training mode (randomization happens only during training)
 
         Returns:
-            batch_exemplars: List of dicts containing bboxes, labels, and embeddings for each sample
-                            Each dict has tensors: bboxes (N, 4), labels (N,), embedding (N, 256)
+            batch_exemplars: List of dicts containing bboxes and embeddings for each label
+                            Each dict maps label -> {'bboxes': (N, 4), 'embedding': (N, 256)}
         """
         batch_exemplars = []
-        all_bboxes = []  # Will contain bboxes for roi_align
-        num_exemplars_per_sample = []  # Track how many exemplars each sample has
+        all_bboxes = []
+        all_sample_indices = []
+        all_labels = []
 
-        # First pass: collect all bboxes and build exemplar structure
+        # First pass: randomly select exemplars for each sample
         for sample_idx, data_sample in enumerate(batch_data_samples):
-            bboxes_per_label_used = defaultdict(int)
-            sample_bboxes = []
-            sample_labels = []
-
             bboxes = data_sample.gt_instances.bboxes
             labels = data_sample.gt_instances.labels
             label_to_count = batch_exemplar_counts[sample_idx]
 
-            for bbox, label in zip(bboxes, labels):
-                label_item = label.item()
-                max_for_this_label = label_to_count.get(label_item, 0)
-                if bboxes_per_label_used[label_item] < max_for_this_label:
-                    sample_bboxes.append(bbox)
-                    sample_labels.append(label)
-                    bboxes_per_label_used[label_item] += 1
-
-            # Stack bboxes for this sample
-            if len(sample_bboxes) > 0:
-                sample_bboxes_tensor = torch.stack(sample_bboxes)  # (num_exemplars_in_sample, 4)
-                all_bboxes.append(sample_bboxes_tensor)
+            # Randomly shuffle indices only during training
+            if training:
+                idxs = torch.randperm(len(bboxes))
             else:
-                sample_bboxes_tensor = torch.empty((0, 4), device=visual_features.device)
-                all_bboxes.append(sample_bboxes_tensor)
-
-            # Initialize exemplars dict with label-indexed structure
-            exemplars = {}
-            for bbox, label in zip(sample_bboxes, sample_labels):
-                label_item = label.item()
-                if label_item not in exemplars:
-                    exemplars[label_item] = {
-                        'bboxes': [],
-                        'embedding': []
-                    }
-                exemplars[label_item]['bboxes'].append(bbox)
-
-            num_exemplars_per_sample.append(len(sample_bboxes))
-            batch_exemplars.append(exemplars)
+                idxs = torch.arange(len(bboxes))
+            
+            # Select exemplars per label
+            selected_indices = []
+            label_counts = defaultdict(int)
+            
+            for idx in idxs:
+                label_item = labels[idx].item()
+                max_for_label = label_to_count.get(label_item, 0)
+                
+                if label_counts[label_item] < max_for_label:
+                    selected_indices.append(idx)
+                    label_counts[label_item] += 1
+            
+            # Gather selected bboxes and labels
+            if len(selected_indices) > 0:
+                selected_indices = torch.tensor(selected_indices, device=bboxes.device)
+                sample_bboxes = bboxes[selected_indices]
+                sample_labels = labels[selected_indices]
+                
+                all_bboxes.append(sample_bboxes)
+                all_sample_indices.extend([sample_idx] * len(selected_indices))
+                all_labels.append(sample_labels)
+            else:
+                all_bboxes.append(torch.empty((0, 4), device=bboxes.device))
+            
+            # Initialize empty exemplar dict for this sample
+            batch_exemplars.append(defaultdict(lambda: {'bboxes': [], 'embedding': []}))
 
         # Perform ROI align if there are any exemplars
-        total_exemplars = sum(num_exemplars_per_sample)
-        if total_exemplars > 0:
-            # Get exemplar features using roi_align
-            exemplar_list = all_bboxes  # List of tensors, one per sample
+        if sum(len(b) for b in all_bboxes) > 0:
+            # Extract features for all bboxes at once
             exemplar_features = self.roi_align(
-                visual_features, exemplar_list, spatial_scale=1/8
-            )
-            # exemplar_features shape: (total_num_bboxes, 256)
-
-            # Distribute embeddings back to batch_exemplars
-            feature_idx = 0
-            for sample_idx in range(len(batch_data_samples)):
-                num_exemplars = num_exemplars_per_sample[sample_idx]
-                if num_exemplars > 0:
-                    # Get the labels and embeddings for this sample
-                    bboxes = batch_data_samples[sample_idx].gt_instances.bboxes
-                    labels = batch_data_samples[sample_idx].gt_instances.labels
-                    label_to_count = batch_exemplar_counts[sample_idx]
-                    bboxes_per_label_used = defaultdict(int)
-
-                    # Iterate through bboxes in the same order as before
-                    local_idx = 0
-                    for bbox, label in zip(bboxes, labels):
-                        label_item = label.item()
-                        max_for_this_label = label_to_count.get(label_item, 0)
-                        if bboxes_per_label_used[label_item] < max_for_this_label:
-                            # This bbox was included, so add its embedding
-                            batch_exemplars[sample_idx][label_item]['embedding'].append(
-                                exemplar_features[feature_idx + local_idx]
-                            )
-                            bboxes_per_label_used[label_item] += 1
-                            local_idx += 1
-
-                    feature_idx += num_exemplars
-
-            # Convert lists to tensors for each label
-            for exemplars in batch_exemplars:
-                for label in exemplars:
-                    exemplars[label]['bboxes'] = torch.stack(exemplars[label]['bboxes'])
-                    if exemplars[label]['embedding']:
-                        exemplars[label]['embedding'] = torch.stack(exemplars[label]['embedding'])
-                    else:
-                        exemplars[label]['embedding'] = torch.empty(
-                            (0, visual_features.shape[1]), device=visual_features.device
-                        )
+                visual_features, all_bboxes, spatial_scale=1/8
+            )  # (total_num_exemplars, C)
+            
+            # Concatenate all labels
+            all_labels_cat = torch.cat(all_labels) if all_labels else torch.empty(0, dtype=torch.long)
+            all_bboxes_cat = torch.cat([b for b in all_bboxes if len(b) > 0])
+            
+            # Distribute features back to samples, organized by label
+            for feat_idx, (sample_idx, bbox, label) in enumerate(
+                zip(all_sample_indices, all_bboxes_cat, all_labels_cat)
+            ):
+                label_item = label.item()
+                batch_exemplars[sample_idx][label_item]['bboxes'].append(bbox)
+                batch_exemplars[sample_idx][label_item]['embedding'].append(exemplar_features[feat_idx])
+        
+        # Convert lists to tensors - only include labels that have exemplars
+        for sample_idx in range(len(batch_data_samples)):
+            exemplars_dict = {}
+            for label, data in batch_exemplars[sample_idx].items():
+                if data['bboxes']:
+                    exemplars_dict[label] = {
+                        'bboxes': torch.stack(data['bboxes']),
+                        'embedding': torch.stack(data['embedding'])
+                    }
+                # Skip labels with no exemplars - don't add empty entries
+            batch_exemplars[sample_idx] = exemplars_dict
 
         return batch_exemplars
 
-    def determine_number_of_exemplar_tokens_to_use(self, batch_data_samples, max_exemplars_per_label=10):
+    def determine_number_of_exemplar_tokens_to_use(self, batch_data_samples, max_exemplars_per_object=10, training: bool = False):
         """
         Determine how many exemplar tokens to use for each label in each sample.
 
         Args:
             batch_data_samples: List of data samples
-            max_exemplars_per_label: Maximum number of exemplars per label
+            max_exemplars_per_object: Maximum number of exemplars per object/label
+            training: Whether in training mode (randomization happens only during training)
 
         Returns:
             List of dicts mapping label -> num_exemplars for each sample
@@ -431,9 +647,15 @@ class FewShotGroundingDINO(GroundingDINO):
 
                 for label, count in zip(unique_labels, counts):
                     label_item = label.item()
-                    # Use min(max_exemplars_per_label, count) exemplars
-                    max_tokens = min(max_exemplars_per_label, count.item())
-                    num_tokens = max_tokens
+                    # Use sampling_rate to determine percentage of available exemplars
+                    max_tokens = min(max_exemplars_per_object, int(count.item() * self.sampling_rate))
+                    # Ensure at least 1 token to keep feature_map_proj in computational graph
+                    max_tokens = max(1, max_tokens)
+                    # Randomize number of tokens only during training
+                    if training:
+                        num_tokens = random.randint(1, max_tokens)
+                    else:
+                        num_tokens = max_tokens
                     label_to_count[label_item] = num_tokens
 
             batch_exemplar_counts.append(label_to_count)
@@ -460,6 +682,52 @@ class FewShotGroundingDINO(GroundingDINO):
             new_text_prompts.append(tuple(text_prompt))
 
         return new_text_prompts
+    
+    def load_state_dict(self, state_dict, strict: bool = True):
+        """Load state dict with automatic handling of architecture differences.
+        
+        This method intelligently handles:
+        1. Loading GroundingDINO weights (missing feature_map_proj)
+        2. Loading FewShotGroundingDINO weights (all params present)
+        3. Partial loading scenarios
+        
+        Args:
+            state_dict: State dictionary to load
+            strict: Whether to strictly enforce key matching. If True and only
+                    FewShot-specific layers are missing, will automatically 
+                    switch to non-strict mode.
+        """
+        model_keys = set(self.state_dict().keys())
+        checkpoint_keys = set(state_dict.keys())
+        
+        missing_keys = model_keys - checkpoint_keys
+        unexpected_keys = checkpoint_keys - model_keys
+        
+        # Define keys specific to FewShotGroundingDINO
+        fewshot_specific_keys = {
+            'feature_map_proj.weight',
+            'feature_map_proj.bias'
+        }
+        
+        # Check if we're loading a base GroundingDINO checkpoint
+        is_base_model = missing_keys == fewshot_specific_keys and not unexpected_keys
+        
+        if is_base_model:
+            print("=" * 60)
+            print("Loading GroundingDINO checkpoint into FewShotGroundingDINO")
+            print(f"Randomly initializing few-shot specific layers: {fewshot_specific_keys}")
+            print("=" * 60)
+            strict = False
+        elif missing_keys or unexpected_keys:
+            if strict:
+                print(f"Warning: Key mismatch detected:")
+                if missing_keys:
+                    print(f"  Missing keys: {missing_keys}")
+                if unexpected_keys:
+                    print(f"  Unexpected keys: {unexpected_keys}")
+        
+        return super().load_state_dict(state_dict, strict=strict)
+
 
 
 # =========================================================================

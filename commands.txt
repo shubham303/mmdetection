@@ -1,0 +1,7 @@
+./tools/torchrun_dis_train.sh configs/few_shot_grounding_dino/few_shot_grounding_dino_swin-t_finetune_8xb4_20e_coco_128.py 1 --work-dir work_dirs/coco_128
+
+
+configs/few_shot_grounding_dino/few_shot_grounding_dino_swin-t_finetune_8xb4_20e_pipe_counting.py
+
+
+./tools/torchrun_dis_train.sh configs/few_shot_grounding_dino/few_shot_grounding_dino_swin-t_finetune_8xb4_20e_pipe_counting.py 1 --work-dir work_dirs/pipe_counting
