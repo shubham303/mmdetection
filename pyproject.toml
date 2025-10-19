@@ -18,6 +18,7 @@ dependencies = [
     "six",
     "terminaltables",
     "tqdm",
+    "wandb"
 ]
 
 [project.optional-dependencies]

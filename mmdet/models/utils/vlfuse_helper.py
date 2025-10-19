@@ -2,7 +2,7 @@
 # Modified from https://github.com/microsoft/GLIP/blob/main/maskrcnn_benchmark/utils/fuse_helper.py  # noqa
 # and https://github.com/microsoft/GLIP/blob/main/maskrcnn_benchmark/modeling/rpn/modeling_bert.py  # noqa
 import math
-from typing import Dict, Optional, Tuple
+from typing import Dict, Literal, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -68,8 +68,9 @@ def clamp_values(vector: Tensor) -> Tensor:
     return vector
 
 
+
 class BiMultiHeadAttention(nn.Module):
-    """Bidirectional fusion Multi-Head Attention layer.
+    """Bidirectional fusion Multi-Head Attention layer with SDPA support.
 
     Args:
         v_dim (int): The dimension of the vision input.
@@ -77,14 +78,19 @@ class BiMultiHeadAttention(nn.Module):
         embed_dim (int): The embedding dimension for the attention operation.
         num_heads (int): The number of attention heads.
         dropout (float, optional): The dropout probability. Defaults to 0.1.
+        attention_mode (str, optional): Attention computation mode. 
+            Options: 'legacy' or 'sdpa'. Defaults to 'sdpa'.
     """
 
-    def __init__(self,
-                 v_dim: int,
-                 l_dim: int,
-                 embed_dim: int,
-                 num_heads: int,
-                 dropout: float = 0.1):
+    def __init__(
+        self,
+        v_dim: int,
+        l_dim: int,
+        embed_dim: int,
+        num_heads: int,
+        dropout: float = 0.1,
+        attention_mode: Literal['legacy', 'sdpa'] = 'sdpa'
+    ):
         super(BiMultiHeadAttention, self).__init__()
 
         self.embed_dim = embed_dim
@@ -95,12 +101,15 @@ class BiMultiHeadAttention(nn.Module):
 
         assert (
             self.head_dim * self.num_heads == self.embed_dim
-        ), 'embed_dim must be divisible by num_heads ' \
+        ), f'embed_dim must be divisible by num_heads ' \
            f'(got `embed_dim`: {self.embed_dim} ' \
            f'and `num_heads`: {self.num_heads}).'
-        self.scale = self.head_dim**(-0.5)
+        
+        self.scale = self.head_dim ** (-0.5)
         self.dropout = dropout
+        self.attention_mode = attention_mode
 
+        # Projection layers (same weights for both modes)
         self.v_proj = nn.Linear(self.v_dim, self.embed_dim)
         self.l_proj = nn.Linear(self.l_dim, self.embed_dim)
         self.values_v_proj = nn.Linear(self.v_dim, self.embed_dim)
@@ -109,6 +118,7 @@ class BiMultiHeadAttention(nn.Module):
         self.out_v_proj = nn.Linear(self.embed_dim, self.v_dim)
         self.out_l_proj = nn.Linear(self.embed_dim, self.l_dim)
 
+        # Legacy attention parameters
         self.stable_softmax_2d = False
         self.clamp_min_for_underflow = True
         self.clamp_max_for_overflow = True
@@ -116,10 +126,12 @@ class BiMultiHeadAttention(nn.Module):
         self._reset_parameters()
 
     def _shape(self, tensor: Tensor, seq_len: int, bsz: int):
+        """Reshape tensor for multi-head attention."""
         return tensor.view(bsz, seq_len, self.num_heads,
                            self.head_dim).transpose(1, 2).contiguous()
 
     def _reset_parameters(self):
+        """Initialize parameters."""
         nn.init.xavier_uniform_(self.v_proj.weight)
         self.v_proj.bias.data.fill_(0)
         nn.init.xavier_uniform_(self.l_proj.weight)
@@ -133,6 +145,110 @@ class BiMultiHeadAttention(nn.Module):
         nn.init.xavier_uniform_(self.out_l_proj.weight)
         self.out_l_proj.bias.data.fill_(0)
 
+    def _prepare_attention_mask_for_sdpa(
+        self,
+        attention_mask: Optional[Tensor],
+        batch_size: int,
+        seq_len_q: int,
+        seq_len_k: int,
+        dtype: torch.dtype
+    ) -> Optional[Tensor]:
+        """Convert boolean attention mask to additive bias for SDPA.
+        
+        SDPA expects:
+        - None for no masking
+        - Boolean mask where True = attend, False = mask out
+        - Float mask with -inf for masked positions
+        """
+        if attention_mask is None:
+            return None
+        
+        # If boolean mask, convert to float with -inf for masked positions
+        if attention_mask.dtype == torch.bool:
+            # Invert mask: True should mean "attend", False should mean "mask out"
+            # But if the input mask is already in the format where 1 = mask out, invert it
+            float_mask = torch.zeros_like(
+                attention_mask, dtype=dtype
+            ).masked_fill_(attention_mask, float('-inf'))
+            return float_mask
+        
+        return attention_mask
+
+    def _legacy_attention(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        attention_mask: Optional[Tensor] = None
+    ) -> Tensor:
+        """Legacy attention computation with manual softmax.
+        
+        Expected input shapes: [bsz * num_heads, seq_len, head_dim]
+        """
+        bsz_times_heads = query.size(0)
+        tgt_len = query.size(1)
+        src_len = key.size(1)
+        bsz = bsz_times_heads // self.num_heads
+        
+        
+        # Compute attention weights: [bsz * num_heads, tgt_len, src_len]
+        attn_weights = torch.bmm(query, key.transpose(1, 2))
+
+        if attn_weights.size() != (bsz_times_heads, tgt_len, src_len):
+            raise ValueError(
+                f'Attention weights should be of '
+                f'size {(bsz_times_heads, tgt_len, src_len)}, '
+                f'but is {attn_weights.size()}')
+
+        # Apply stability tricks
+        if self.stable_softmax_2d:
+            attn_weights = attn_weights - attn_weights.max()
+
+        if self.clamp_min_for_underflow:
+            attn_weights = torch.clamp(attn_weights, min=-MAX_CLAMP_VALUE)
+        if self.clamp_max_for_overflow:
+            attn_weights = torch.clamp(attn_weights, max=MAX_CLAMP_VALUE)
+
+        # Apply attention mask
+        if attention_mask is not None:
+            attn_weights = attn_weights.view(
+                bsz, self.num_heads, tgt_len, src_len
+            ) + attention_mask
+            attn_weights = attn_weights.view(
+                bsz * self.num_heads, tgt_len, src_len
+            )
+
+        # Softmax and dropout
+        attn_weights = F.softmax(attn_weights, dim=-1)
+        attn_probs = F.dropout(
+            attn_weights, p=self.dropout, training=self.training
+        )
+
+        # Apply attention to values
+        attn_output = torch.bmm(attn_probs, value)
+        
+        return attn_output
+
+    def _sdpa_attention(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        attention_mask: Optional[Tensor] = None
+    ) -> Tensor:
+        """SDPA-based attention using PyTorch's fused kernels."""
+        # SDPA expects: [bsz, num_heads, seq_len, head_dim]
+        attn_output = F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=attention_mask,
+            dropout_p=self.dropout if self.training else 0.0,
+            scale=self.scale
+        )
+        
+        return attn_output
+
     def forward(
         self,
         vision: Tensor,
@@ -140,112 +256,155 @@ class BiMultiHeadAttention(nn.Module):
         attention_mask_v: Optional[Tensor] = None,
         attention_mask_l: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor]:
+        """
+        Forward pass with bidirectional attention.
+        
+        Args:
+            vision: Vision features [bsz, tgt_len, v_dim]
+            lang: Language features [bsz, src_len, l_dim]
+            attention_mask_v: Mask for vision tokens [bsz, tgt_len]
+            attention_mask_l: Mask for language tokens [bsz, src_len]
+            
+        Returns:
+            Tuple of attended vision and language features
+        """
         bsz, tgt_len, _ = vision.size()
+        src_len = lang.size(1)
 
-        query_states = self.v_proj(vision) * self.scale
-        key_states = self._shape(self.l_proj(lang), -1, bsz)
-        value_v_states = self._shape(self.values_v_proj(vision), -1, bsz)
-        value_l_states = self._shape(self.values_l_proj(lang), -1, bsz)
+        # Project to queries, keys, values
+        query_states = self.v_proj(vision)
+        key_states = self.l_proj(lang)
+        value_v_states = self.values_v_proj(vision)
+        value_l_states = self.values_l_proj(lang)
 
-        proj_shape = (bsz * self.num_heads, -1, self.head_dim)
-        query_states = self._shape(query_states, tgt_len,
-                                   bsz).view(*proj_shape)
-        key_states = key_states.view(*proj_shape)
-        value_v_states = value_v_states.view(*proj_shape)
-        value_l_states = value_l_states.view(*proj_shape)
+        # Reshape for multi-head attention
+        # For SDPA: [bsz, num_heads, seq_len, head_dim]
+        query_states = self._shape(query_states, tgt_len, bsz)
+        key_states = self._shape(key_states, src_len, bsz)
+        value_v_states = self._shape(value_v_states, tgt_len, bsz)
+        value_l_states = self._shape(value_l_states, src_len, bsz)
 
-        src_len = key_states.size(1)
-        attn_weights = torch.bmm(query_states, key_states.transpose(1, 2))
+        if self.attention_mode == 'sdpa':
+            # Prepare masks for SDPA (additive bias format)
+            mask_v_to_l = None
+            mask_l_to_v = None
+            
+            if attention_mask_l is not None:
+                # Vision attending to language
+                # Expand mask to [bsz, 1, 1, src_len] -> [bsz, 1, tgt_len, src_len]
+                mask_v_to_l = attention_mask_l.unsqueeze(1).unsqueeze(1)
+                mask_v_to_l = mask_v_to_l.expand(bsz, 1, tgt_len, src_len)
+                mask_v_to_l = mask_v_to_l.masked_fill(
+                    mask_v_to_l == 0, float('-inf')
+                )
+            
+            if attention_mask_v is not None:
+                # Language attending to vision
+                # Note: For language-to-vision, we mask where True (opposite of vision-to-language)
+                mask_l_to_v = attention_mask_v.unsqueeze(1).unsqueeze(1)
+                mask_l_to_v = mask_l_to_v.expand(bsz, 1, src_len, tgt_len)
+                float_mask = torch.zeros_like(mask_l_to_v, dtype=query_states.dtype)
+                mask_l_to_v = float_mask.masked_fill(mask_l_to_v, float('-inf'))
 
-        if attn_weights.size() != (bsz * self.num_heads, tgt_len, src_len):
-            raise ValueError(
-                f'Attention weights should be of '
-                f'size {(bsz * self.num_heads, tgt_len, src_len)}, '
-                f'but is {attn_weights.size()}')
+            # Vision attends to language
+            attn_output_v = self._sdpa_attention(
+                query_states, key_states, value_l_states, mask_v_to_l
+            )
+            
+            # Language attends to vision (queries and keys are swapped)
+            query_l = key_states
+            key_v = query_states
+            attn_output_l = self._sdpa_attention(
+                query_l, key_v, value_v_states, mask_l_to_v
+            )
 
-        if self.stable_softmax_2d:
-            attn_weights = attn_weights - attn_weights.max()
+        else:  # legacy mode
+            # Reshape for legacy: [bsz * num_heads, seq_len, head_dim]
+            proj_shape = (bsz * self.num_heads, -1, self.head_dim)
+            query_states_legacy = query_states.reshape(*proj_shape)
+            key_states_legacy = key_states.reshape(*proj_shape)
+            value_v_states_legacy = value_v_states.reshape(*proj_shape)
+            value_l_states_legacy = value_l_states.reshape(*proj_shape)
 
-        if self.clamp_min_for_underflow:
-            # Do not increase -50000, data type half has quite limited range
-            attn_weights = torch.clamp(attn_weights, min=-MAX_CLAMP_VALUE)
-        if self.clamp_max_for_overflow:
-            # Do not increase 50000, data type half has quite limited range
-            attn_weights = torch.clamp(attn_weights, max=MAX_CLAMP_VALUE)
+            # Prepare masks for legacy attention
+            mask_v_to_l = None
+            if attention_mask_l is not None:
+                mask_v_to_l = attention_mask_l.unsqueeze(1).unsqueeze(1)
+                mask_v_to_l = mask_v_to_l.expand(bsz, 1, tgt_len, src_len)
+                mask_v_to_l = mask_v_to_l.masked_fill(
+                    mask_v_to_l == 0, -9e15
+                )
 
-        attn_weights_T = attn_weights.transpose(1, 2)
-        attn_weights_l = (
-            attn_weights_T -
-            torch.max(attn_weights_T, dim=-1, keepdim=True)[0])
-        if self.clamp_min_for_underflow:
-            # Do not increase -50000, data type half has quite limited range
-            attn_weights_l = torch.clamp(attn_weights_l, min=-MAX_CLAMP_VALUE)
-        if self.clamp_max_for_overflow:
-            # Do not increase 50000, data type half has quite limited range
-            attn_weights_l = torch.clamp(attn_weights_l, max=MAX_CLAMP_VALUE)
+            # Vision attends to language
+            attn_output_v = self._legacy_attention(
+                query_states_legacy, key_states_legacy, value_l_states_legacy, mask_v_to_l
+            )
 
-        if attention_mask_v is not None:
-            attention_mask_v = (
-                attention_mask_v[:, None,
-                                 None, :].repeat(1, self.num_heads, 1,
-                                                 1).flatten(0, 1))
-            attn_weights_l.masked_fill_(attention_mask_v, float('-inf'))
+            # Language attends to vision
+            # Transpose attention: compute attn_weights^T
+            attn_weights = torch.bmm(query_states_legacy, key_states_legacy.transpose(1, 2))
+            
+            if self.stable_softmax_2d:
+                attn_weights = attn_weights - attn_weights.max()
+            if self.clamp_min_for_underflow:
+                attn_weights = torch.clamp(attn_weights, min=-MAX_CLAMP_VALUE)
+            if self.clamp_max_for_overflow:
+                attn_weights = torch.clamp(attn_weights, max=MAX_CLAMP_VALUE)
 
-        attn_weights_l = attn_weights_l.softmax(dim=-1)
+            attn_weights_T = attn_weights.transpose(1, 2)
+            attn_weights_l = (
+                attn_weights_T -
+                torch.max(attn_weights_T, dim=-1, keepdim=True)[0]
+            )
+            
+            if self.clamp_min_for_underflow:
+                attn_weights_l = torch.clamp(
+                    attn_weights_l, min=-MAX_CLAMP_VALUE
+                )
+            if self.clamp_max_for_overflow:
+                attn_weights_l = torch.clamp(
+                    attn_weights_l, max=MAX_CLAMP_VALUE
+                )
 
-        if attention_mask_l is not None:
-            assert (attention_mask_l.dim() == 2)
-            attention_mask = attention_mask_l.unsqueeze(1).unsqueeze(1)
-            attention_mask = attention_mask.expand(bsz, 1, tgt_len, src_len)
-            attention_mask = attention_mask.masked_fill(
-                attention_mask == 0, -9e15)
+            if attention_mask_v is not None:
+                attention_mask_v_expanded = (
+                    attention_mask_v[:, None, None, :].repeat(
+                        1, self.num_heads, 1, 1
+                    ).flatten(0, 1)
+                )
+                attn_weights_l.masked_fill_(
+                    attention_mask_v_expanded, float('-inf')
+                )
 
-            if attention_mask.size() != (bsz, 1, tgt_len, src_len):
-                raise ValueError('Attention mask should be of '
-                                 f'size {(bsz, 1, tgt_len, src_len)}')
-            attn_weights = attn_weights.view(bsz, self.num_heads, tgt_len,
-                                             src_len) + attention_mask
-            attn_weights = attn_weights.view(bsz * self.num_heads, tgt_len,
-                                             src_len)
+            attn_weights_l = attn_weights_l.softmax(dim=-1)
+            attn_probs_l = F.dropout(
+                attn_weights_l, p=self.dropout, training=self.training
+            )
+            
+            attn_output_l = torch.bmm(attn_probs_l, value_v_states_legacy)
 
-        attn_weights_v = nn.functional.softmax(attn_weights, dim=-1)
+            # Reshape outputs back to [bsz, num_heads, seq_len, head_dim]
+            attn_output_v = attn_output_v.view(
+                bsz, self.num_heads, tgt_len, self.head_dim
+            )
+            attn_output_l = attn_output_l.view(
+                bsz, self.num_heads, src_len, self.head_dim
+            )
 
-        attn_probs_v = F.dropout(
-            attn_weights_v, p=self.dropout, training=self.training)
-        attn_probs_l = F.dropout(
-            attn_weights_l, p=self.dropout, training=self.training)
+        # Reshape: [bsz, num_heads, seq_len, head_dim] -> [bsz, seq_len, embed_dim]
+        attn_output_v = attn_output_v.transpose(1, 2).reshape(
+            bsz, tgt_len, self.embed_dim
+        )
+        attn_output_l = attn_output_l.transpose(1, 2).reshape(
+            bsz, src_len, self.embed_dim
+        )
 
-        attn_output_v = torch.bmm(attn_probs_v, value_l_states)
-        attn_output_l = torch.bmm(attn_probs_l, value_v_states)
-
-        if attn_output_v.size() != (bsz * self.num_heads, tgt_len,
-                                    self.head_dim):
-            raise ValueError(
-                '`attn_output_v` should be of '
-                f'size {(bsz, self.num_heads, tgt_len, self.head_dim)}, '
-                f'but is {attn_output_v.size()}')
-
-        if attn_output_l.size() != (bsz * self.num_heads, src_len,
-                                    self.head_dim):
-            raise ValueError(
-                '`attn_output_l` should be of size '
-                f'{(bsz, self.num_heads, src_len, self.head_dim)}, '
-                f'but is {attn_output_l.size()}')
-
-        attn_output_v = attn_output_v.view(bsz, self.num_heads, tgt_len,
-                                           self.head_dim)
-        attn_output_v = attn_output_v.transpose(1, 2)
-        attn_output_v = attn_output_v.reshape(bsz, tgt_len, self.embed_dim)
-
-        attn_output_l = attn_output_l.view(bsz, self.num_heads, src_len,
-                                           self.head_dim)
-        attn_output_l = attn_output_l.transpose(1, 2)
-        attn_output_l = attn_output_l.reshape(bsz, src_len, self.embed_dim)
-
+        # Output projections
         attn_output_v = self.out_v_proj(attn_output_v)
         attn_output_l = self.out_l_proj(attn_output_l)
 
         return attn_output_v, attn_output_l
+
 
 
 class BiAttentionBlock(nn.Module):

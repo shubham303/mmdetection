@@ -3,6 +3,9 @@ from .augment_wrappers import AutoAugment, RandAugment
 from .colorspace import (AutoContrast, Brightness, Color, ColorTransform,
                          Contrast, Equalize, Invert, Posterize, Sharpness,
                          Solarize, SolarizeAdd)
+from .few_shot_transforms import (AddTextPrompt, AppendVisualTokensToText,
+                                   LoadManualFewShotExemplars,
+                                   PrepareFewShotExemplars)
 from .formatting import (ImageToTensor, PackDetInputs, PackReIDInputs,
                          PackTrackInputs, ToTensor, Transpose)
 from .frame_sampling import BaseFrameSample, UniformRefFrameSample
@@ -41,5 +44,6 @@ __all__ = [
     'LoadTrackAnnotations', 'BaseFrameSample', 'UniformRefFrameSample',
     'PackTrackInputs', 'PackReIDInputs', 'FixScaleResize',
     'ResizeShortestEdge', 'GTBoxSubOne_GLIP', 'RandomFlip_GLIP',
-    'RandomSamplingNegPos', 'LoadTextAnnotations'
+    'RandomSamplingNegPos', 'LoadTextAnnotations', 'PrepareFewShotExemplars',
+    'AppendVisualTokensToText', 'LoadManualFewShotExemplars', 'AddTextPrompt'
 ]

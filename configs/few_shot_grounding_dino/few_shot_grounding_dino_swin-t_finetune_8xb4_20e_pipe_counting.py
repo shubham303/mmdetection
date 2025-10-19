@@ -4,9 +4,11 @@ _base_ = './few_shot_grounding_dino_swin-t_pretrain_obj365.py'
 data_root = 'data/pipe_counting/'
 class_name = ('pipe','pipe',)
 num_classes = len(class_name)
-metainfo = dict(classes=class_name, palette=[(220, 20, 60)])
+metainfo = dict(classes=class_name, palette=[(220, 20, 60),(220, 20, 60), ])
 
-model = dict(bbox_head=dict(num_classes=num_classes))
+model = dict(bbox_head=dict(num_classes=num_classes), backbone=dict(frozen_stages=4))
+
+#model = dict(bbox_head=dict(num_classes=num_classes))
 
 # Data pipeline configuration
 train_pipeline = [
@@ -44,11 +46,41 @@ train_pipeline = [
                     keep_ratio=True)
             ]
         ]),
+    # Few-shot transforms - prepare exemplars and append visual tokens
+    dict(
+        type='PrepareFewShotExemplars',
+        max_exemplars_per_object=5,
+        sampling_rate=0.3,
+        training=True,
+        min_exemplars=1),
+    dict(type='AppendVisualTokensToText'),
     dict(
         type='PackDetInputs',
         meta_keys=('img_id', 'img_path', 'ori_shape', 'img_shape',
                    'scale_factor', 'flip', 'flip_direction', 'text',
                    'custom_entities'))
+]
+
+# Test/validation pipeline
+test_pipeline = [
+    dict(type='LoadImageFromFile'),
+    dict(
+        type='FixScaleResize',
+        scale=(800, 1333),
+        keep_ratio=True),
+    dict(type='LoadAnnotations', with_bbox=True),
+    # Few-shot transforms for testing (deterministic)
+    dict(
+        type='PrepareFewShotExemplars',
+        max_exemplars_per_object=5,
+        sampling_rate=0.3,
+        training=False,  # Deterministic selection
+        min_exemplars=1),
+    dict(type='AppendVisualTokensToText'),
+    dict(
+        type='PackDetInputs',
+        meta_keys=('img_id', 'img_path', 'ori_shape', 'img_shape',
+                   'scale_factor', 'text', 'custom_entities'))
 ]
 
 # Dataloader configuration
@@ -69,14 +101,16 @@ val_dataloader = dict(
         metainfo=metainfo,
         data_root=data_root,
         ann_file='valid/_annotations.coco.json',
-        data_prefix=dict(img='valid/')))
+        data_prefix=dict(img='valid/'),
+        pipeline=test_pipeline))
 
 test_dataloader = dict(
     dataset=dict(
         metainfo=metainfo,
         data_root=data_root,
         ann_file='test/_annotations.coco.json',
-        data_prefix=dict(img='test/')))
+        data_prefix=dict(img='test/'),
+        pipeline=test_pipeline))
 
 # Evaluator configuration
 val_evaluator = dict(ann_file=data_root + 'valid/_annotations.coco.json')
@@ -103,14 +137,25 @@ param_scheduler = [
 ]
 
 # Optimizer configuration with frozen backbone and language model
-optim_wrapper = dict(
+optim_wrapper = dict(   
+    type='AmpOptimWrapper',
     optimizer=dict(lr=0.0001),
     paramwise_cfg=dict(
         custom_keys={
             'absolute_pos_embed': dict(decay_mult=0.),
             'backbone': dict(lr_mult=0.0),  # Freeze backbone
             'language_model': dict(lr_mult=0.0),  # Freeze language model
+            'text_feat_map' : dict(lr_mult=0.0)  # Freeze text feature map
         }))
+
+auto_scale_lr = dict(base_batch_size=32)       
 
 # Load pre-trained Grounding DINO weights
 load_from = 'https://download.openmmlab.com/mmdetection/v3.0/mm_grounding_dino/grounding_dino_swin-t_pretrain_obj365_goldg_grit9m_v3det/grounding_dino_swin-t_pretrain_obj365_goldg_grit9m_v3det_20231204_095047-b448804b.pth'  # noqa
+
+
+"""visualizer = dict(
+    type='DetLocalVisualizer',
+    vis_backends=[dict(type='WandbVisBackend',
+                        init_kwargs=dict(project='few shot grounding dino pipe counting'))],
+)"""

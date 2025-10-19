@@ -103,9 +103,6 @@ Train a baseline model without the text component:
 ### c) Add Flash Attention
 - See task #4 above
 
-### d) Implement Sub-sentence RoPE
-- Apply Rotary Position Embeddings at sub-sentence level
-- Better positional encoding for text tokens
 
 ---
 
@@ -191,3 +188,10 @@ model = torch.compile(model, mode='max-autotune')
 7. **Seventh:** Add architectural improvements (#6)
 
 Would you like me to help you implement any specific component from this plan?
+
+
+
+****
+freeze backbone , language model and language_feat_map.
+*********
+

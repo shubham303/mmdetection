@@ -5,3 +5,13 @@ configs/few_shot_grounding_dino/few_shot_grounding_dino_swin-t_finetune_8xb4_20e
 
 
 ./tools/torchrun_dis_train.sh configs/few_shot_grounding_dino/few_shot_grounding_dino_swin-t_finetune_8xb4_20e_pipe_counting.py 1 --work-dir work_dirs/pipe_counting
+
+
+python tools/test.py configs/few_shot_grounding_dino/few_shot_grounding_dino_swin-t_finetune_8xb4_20e_pipe_counting.py \
+        /mnt/d/shubham/codes/mmdetection/work_dirs/pipe_counting/best_coco_bbox_mAP_epoch_9.pth  --work-dir work_dirs/pipe_counting --show-dir visualization
+
+
+python demo/image_demo.py images/00117_jpg.rf.8798573a81155fb4c5b96b1bbfb9d300.jpg \
+        configs/few_shot_grounding_dino/few_shot_grounding_dino_swin-t_finetune_8xb4_20e_pipe_counting.py \
+        --weights /mnt/d/shubham/codes/mmdetection/work_dirs/pipe_counting/best_coco_bbox_mAP_epoch_9.pth \
+        --texts 'pipe.' 

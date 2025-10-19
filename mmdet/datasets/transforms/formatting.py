@@ -122,6 +122,31 @@ class PackDetInputs(BaseTransform):
                 scores=to_tensor(results['proposals_scores']))
             data_sample.proposals = proposals
 
+        # Pack few-shot exemplars if present
+        if 'few_shot_exemplars' in results:
+            exemplars = results['few_shot_exemplars']
+            exemplar_data = InstanceData()
+
+            # Pack bboxes - handle same way as gt_bboxes
+            if 'bboxes' in exemplars:
+                if isinstance(exemplars['bboxes'], BaseBoxes):
+                    # Keep as BaseBoxes (same as gt_bboxes handling above)
+                    exemplar_data.bboxes = exemplars['bboxes']
+                else:
+                    # Convert numpy arrays to tensors (for consistency)
+                    exemplar_data.bboxes = to_tensor(exemplars['bboxes'])
+
+            # Pack labels - convert to tensor like gt_bboxes_labels
+            if 'labels' in exemplars:
+                exemplar_data.labels = to_tensor(exemplars['labels'])
+
+            data_sample.few_shot_exemplars = exemplar_data
+
+            # Store label_to_count as metainfo (not in InstanceData)
+            # InstanceData requires all fields to have same length
+            if 'label_to_count' in exemplars:
+                data_sample.set_metainfo({'label_to_count': exemplars['label_to_count']})
+
         if 'gt_seg_map' in results:
             gt_sem_seg_data = dict(
                 sem_seg=to_tensor(results['gt_seg_map'][None, ...].copy()))

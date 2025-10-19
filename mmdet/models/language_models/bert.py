@@ -94,6 +94,8 @@ class BertModel(BaseModel):
             the embedded model. Defaults to 1.
         use_checkpoint (bool, optional): whether to use gradient checkpointing.
              Defaults to False.
+        freeze (bool, optional): whether to freeze the language backbone
+            (stop grad and set eval mode). Defaults to False.
     """
 
     def __init__(self,
@@ -106,11 +108,13 @@ class BertModel(BaseModel):
                  num_layers_of_embedded: int = 1,
                  use_checkpoint: bool = False,
                  visual_token: str = '*',
+                 freeze: bool = False,
                  **kwargs) -> None:
 
         super().__init__(**kwargs)
         self.max_tokens = max_tokens
         self.pad_to_max = pad_to_max
+        self.freeze = freeze
 
         if AutoTokenizer is None:
             raise RuntimeError(
@@ -139,6 +143,23 @@ class BertModel(BaseModel):
         self.visual_token = visual_token
         self.visual_token_id = self.tokenizer.convert_tokens_to_ids(
             self.visual_token)
+
+        # Freeze language backbone if requested
+        self._freeze_language_backbone()
+
+    def _freeze_language_backbone(self):
+        """Freeze the language backbone parameters."""
+        if self.freeze:
+            self.language_backbone.eval()
+            for param in self.language_backbone.parameters():
+                param.requires_grad = False
+
+    def train(self, mode=True):
+        """Override train method to keep language backbone frozen."""
+        super().train(mode)
+        if self.freeze:
+            self.language_backbone.eval()
+        return self
 
     def forward(self, captions: Sequence[str], **kwargs) -> dict:
         """Forward function."""

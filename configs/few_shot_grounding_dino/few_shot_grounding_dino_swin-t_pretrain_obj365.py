@@ -14,6 +14,7 @@ model = dict(
     sampling_rate=0.3,
     visual_embed_dim=256,
     num_outs=4,   # should be the same as neck.num_outs
+    compile=True,
     # Standard Grounding DINO parameters
     num_queries=900,
     with_box_refine=True,
@@ -33,6 +34,7 @@ model = dict(
         use_sub_sentence_represent=True,
         special_tokens_list=['[CLS]', '[SEP]', '.', '?'],
         add_pooling_layer=False,
+        freeze=True
     ),
     backbone=dict(
         type='SwinTransformer',
@@ -48,7 +50,7 @@ model = dict(
         drop_path_rate=0.2,
         patch_norm=True,
         out_indices=(1, 2, 3),
-        with_cp=True,
+        with_cp=False,
         convert_weights=True,
         frozen_stages=-1,
         init_cfg=dict(type='Pretrained', checkpoint=pretrained)),
@@ -206,8 +208,8 @@ coco_od_dataset = dict(
 
 train_dataloader = dict(
     _delete_=True,
-    batch_size=4,
-    num_workers=4,
+    batch_size=8,
+    num_workers=12,
     persistent_workers=True,
     sampler=dict(type='DefaultSampler', shuffle=True),
     batch_sampler=dict(type='AspectRatioBatchSampler'),
