@@ -5,7 +5,7 @@ from typing import Union
 import torch
 from torch import Tensor
 from torch import nn
-import random
+
 from mmdet.registry import MODELS
 from mmdet.structures import SampleList
 from .grounding_dino import GroundingDINO
@@ -87,30 +87,25 @@ class FewShotGroundingDINO(GroundingDINO):
 
     def __init__(self,
                  *args,
-                 max_exemplars_per_object: int = 5,
-                 sampling_rate: float = 0.3,
                  visual_embed_dim: int = 256,
                  num_outs: int = 4,
-                 text_dropout_rate: float = 0.0,
-                 visual_only_rate: float = 0.0,
                  compile: bool = False,
                  **kwargs) -> None:
         """
         Args:
-            max_exemplars_per_object: Maximum number of exemplars to use per object/label
-            sampling_rate: Sampling rate for selecting exemplars (0.0 to 1.0)
             visual_embed_dim: Dimension of visual embeddings
             num_outs: Number of feature map outputs from neck
-            text_dropout_rate: Probability of removing text labels that are not in GT (0.0 to 1.0)
-            visual_only_rate: Probability of making a label visual-only (asterisks only) (0.0 to 1.0)
+            compile: Whether to compile the model (not currently used)
             *args, **kwargs: Arguments passed to parent GroundingDINO class
+
+        Note:
+            Exemplar selection parameters (max_exemplars_per_object, sampling_rate) and
+            text randomization parameters (text_dropout_rate, visual_only_rate) should now
+            be configured in the dataset pipeline using PrepareFewShotExemplars and
+            RandomizeTextPrompts transforms.
         """
-        self.max_exemplars_per_object = max_exemplars_per_object
-        self.sampling_rate = sampling_rate
         self.visual_embed_dim = visual_embed_dim
         self.num_outs = num_outs
-        self.text_dropout_rate = text_dropout_rate
-        self.visual_only_rate = visual_only_rate
         self.compile = compile
         super().__init__(*args, **kwargs)
 
@@ -404,70 +399,6 @@ class FewShotGroundingDINO(GroundingDINO):
             positive_map, plus=1)
         return positive_map_label_to_token, positive_map
 
-
-    def randomize_text_prompts_for_training(
-        self,
-        text_prompts: list[tuple[str]],
-        gt_labels: list[Tensor]
-    ) -> tuple[list[tuple[str]], list[dict[int, int]]]:
-        """Randomize text prompts during training for data augmentation.
-
-        This function performs two types of randomization:
-        1. Text dropout: Remove labels that are NOT in the ground truth
-        2. Visual-only: Replace some label text with only asterisks (visual exemplars only)
-
-        Args:
-            text_prompts: List of text prompt tuples, one per sample (e.g., [('cat**', 'dog*', ...)])
-            gt_labels: List of ground truth label tensors, one per sample
-
-        Returns:
-            - randomized_text_prompts: Modified text prompts
-            - label_mappings: List of dicts mapping original label indices to new indices
-                             (needed because removing labels changes indices)
-        """
-        randomized_text_prompts = []
-        label_mappings = []
-
-        for text_prompt, gt_label in zip(text_prompts, gt_labels):
-            # Get unique GT labels for this sample
-            gt_label_set = set(gt_label.tolist())
-
-            # Build new text prompt and mapping
-            new_text_prompt = []
-            old_to_new_mapping = {}
-
-            for old_idx, label_text in enumerate(text_prompt):
-                is_in_gt = old_idx in gt_label_set
-
-                if not is_in_gt:
-                    # Label NOT in GT: randomly drop it with text_dropout_rate
-                    if random.random() < self.text_dropout_rate:
-                        # Skip this label (remove from text prompt)
-                        continue
-
-                # Label is kept - decide if it should be visual-only
-                if is_in_gt and random.random() < self.visual_only_rate:
-                    # Make it visual-only: extract only asterisks
-                    asterisks = ''.join([c for c in label_text if c == '*'])
-                    if asterisks:  # Only if there are asterisks
-                        new_label_text = asterisks
-                    else:
-                        # If no asterisks, keep original (can't make it visual-only)
-                        new_label_text = label_text
-                else:
-                    # Keep original label text
-                    new_label_text = label_text
-
-                # Add to new prompt and create mapping
-                new_idx = len(new_text_prompt)
-                old_to_new_mapping[old_idx] = new_idx
-                new_text_prompt.append(new_label_text)
-
-            randomized_text_prompts.append(tuple(new_text_prompt))
-            label_mappings.append(old_to_new_mapping)
-
-        return randomized_text_prompts, label_mappings
-
     def combine_features(self, mlvl_feats: list[Tensor]) -> Tensor:
         """Combine multi-level features into a unified feature map.
 
@@ -701,65 +632,6 @@ class FewShotGroundingDINO(GroundingDINO):
 
         return batch_exemplars
 
-    def determine_number_of_exemplar_tokens_to_use(self, batch_data_samples, max_exemplars_per_object=10, training: bool = False):
-        """
-        Determine how many exemplar tokens to use for each label in each sample.
-
-        Args:
-            batch_data_samples: List of data samples
-            max_exemplars_per_object: Maximum number of exemplars per object/label
-            training: Whether in training mode (randomization happens only during training)
-
-        Returns:
-            List of dicts mapping label -> num_exemplars for each sample
-        """
-        batch_exemplar_counts = []
-
-        for data_sample in batch_data_samples:
-            labels = data_sample.gt_instances.labels
-            label_to_count = {}
-
-            if len(labels) > 0:
-                unique_labels, counts = labels.unique(return_counts=True)
-
-                for label, count in zip(unique_labels, counts):
-                    label_item = label.item()
-                    # Use sampling_rate to determine percentage of available exemplars
-                    max_tokens = min(max_exemplars_per_object, int(count.item() * self.sampling_rate))
-                    # Ensure at least 1 token to keep feature_map_proj in computational graph
-                    max_tokens = max(1, max_tokens)
-                    # Randomize number of tokens only during training
-                    if training:
-                        num_tokens = random.randint(0, max_tokens)
-                    else:
-                        num_tokens = max_tokens
-                    label_to_count[label_item] = num_tokens
-
-            batch_exemplar_counts.append(label_to_count)
-
-        return batch_exemplar_counts
-
-    def append_visual_token_placeholders_to_text_prompts(self, text_prompts, num_visual_exemplar_tokens_per_label):
-        """
-        Append visual token placeholders (*) to text prompts based on the number of exemplar tokens per label.
-
-        Args:
-            text_prompts: List of text prompts (tuples of strings), one per sample in batch
-            num_visual_exemplar_tokens_per_label: List of dicts (one per sample), each dict maps label -> num_tokens
-
-        Returns:
-            new_text_prompts: List of text prompts with * appended to labels that have visual exemplar tokens
-        """
-        new_text_prompts = []
-        for i, text_prompt in enumerate(text_prompts):
-            text_prompt = list(text_prompt)
-            for label, num_tokens in num_visual_exemplar_tokens_per_label[i].items():
-                for _ in range(num_tokens):
-                    text_prompt[label] = text_prompt[label] + '*'
-            new_text_prompts.append(tuple(text_prompt))
-
-        return new_text_prompts
-    
     def load_state_dict(self, state_dict, strict: bool = True):
         """Load state dict with automatic handling of architecture differences.
         
@@ -804,77 +676,3 @@ class FewShotGroundingDINO(GroundingDINO):
                     print(f"  Unexpected keys: {unexpected_keys}")
         
         return super().load_state_dict(state_dict, strict=strict)
-
-
-
-# =========================================================================
-# Standalone utility functions for testing/debugging
-# =========================================================================
-
-def load_data():
-    """Load test data from pickle file."""
-    import pickle
-    with open('/mnt/d/shubham/codes/mmdetection/data.pkl', 'rb') as f:
-        data = pickle.load(f)
-
-    visual_features = data['visual_features']
-    text_dict = data['text_dict']
-    batch_data_samples = data['batch_data_samples']
-    return visual_features, text_dict, batch_data_samples
-
-
-def main():
-    """Test the few-shot functionality with sample data."""
-    visual_features, text_dict, batch_data_samples = load_data()
-    print("Visual Features Shape:", visual_features.shape)
-    print("Text Dict Keys:", text_dict.keys())
-    print("Batch Data Samples Length:", len(batch_data_samples))
-
-    # Step 1: Determine how many exemplar tokens to use per label
-    batch_exemplar_counts = FewShotGroundingDINO.determine_number_of_exemplar_tokens_to_use(
-        batch_data_samples
-    )
-    print("\nBatch Exemplar Counts:", batch_exemplar_counts)
-
-    # Step 2: Extract exemplar embeddings from visual features
-    batch_exemplars = FewShotGroundingDINO.extract_exemplar_tokens(
-        visual_features, batch_data_samples, batch_exemplar_counts
-    )
-    print("\nBatch Exemplars extracted")
-    for idx, exemplars in enumerate(batch_exemplars):
-        print(f"  Sample {idx}: {len(exemplars)} labels with exemplars")
-        for label, data in exemplars.items():
-            print(f"    Label {label}: {data['embedding'].shape[0]} exemplars")
-
-    # Step 3: Create text prompts with * placeholders
-    text_prompts = []
-    for sample_idx, exemplar_counts in enumerate(batch_exemplar_counts):
-        # Get class names from data_sample
-        num_classes = len(batch_data_samples[sample_idx].gt_instances.labels.unique())
-        prompt = []
-        for label_idx in range(num_classes):
-            class_name = f"class{label_idx}"
-            num_stars = exemplar_counts.get(label_idx, 0)
-            prompt.append(class_name + '*' * num_stars)
-        text_prompts.append(tuple(prompt))
-
-    print("\nText Prompts with * placeholders:")
-    for idx, prompt in enumerate(text_prompts):
-        print(f"  Sample {idx}: {prompt}")
-
-    # Step 4: Replace * token embeddings with visual exemplar embeddings
-    modified_text_dict = FewShotGroundingDINO.replace_visual_token_placeholders_with_exemplar_embeddings(
-        text_dict, batch_exemplars, text_prompts
-    )
-
-    print("\nOriginal text_dict['embedded'] shape:", text_dict['embedded'].shape)
-    print("Modified text_dict['embedded'] shape:", modified_text_dict['embedded'].shape)
-    print("\nVisual token positions replaced with exemplar embeddings!")
-
-    # Check which positions were modified
-    print("\nVisual token mask (True = * token):")
-    print(text_dict['visual_token_mask'])
-
-
-if __name__ == "__main__":
-    main()

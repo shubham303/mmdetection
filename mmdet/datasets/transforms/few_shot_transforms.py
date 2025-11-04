@@ -250,6 +250,120 @@ class AppendVisualTokensToText(BaseTransform):
 
 
 @TRANSFORMS.register_module()
+class RandomizeTextPrompts(BaseTransform):
+    """Randomize text prompts during training for data augmentation.
+
+    This transform performs two types of randomization:
+    1. Text dropout: Remove labels that are NOT in the ground truth
+    2. Visual-only: Replace some label text with only asterisks (visual exemplars only)
+
+    This should be applied AFTER AppendVisualTokensToText so that asterisks are
+    already added to the text prompts.
+
+    Args:
+        text_dropout_rate (float): Probability of removing labels NOT in GT.
+            Defaults to 0.0 (no dropout).
+        visual_only_rate (float): Probability of making a GT label visual-only
+            (asterisks only). Defaults to 0.0 (no visual-only).
+        training (bool): Whether in training mode. Randomization only happens
+            during training. Defaults to True.
+
+    Required Keys:
+        - text (tuple): Tuple of class names (with asterisks already appended)
+        - gt_bboxes_labels (np.ndarray): Ground truth labels
+
+    Modified Keys:
+        - text (tuple): Randomized text prompts
+        - tokens_positive_updated (bool): Flag indicating that token mappings need update
+    """
+
+    def __init__(
+        self,
+        text_dropout_rate: float = 0.0,
+        visual_only_rate: float = 0.0,
+        training: bool = True,
+    ) -> None:
+        self.text_dropout_rate = text_dropout_rate
+        self.visual_only_rate = visual_only_rate
+        self.training = training
+
+    def transform(self, results: dict) -> dict:
+        """Transform function to randomize text prompts.
+
+        Args:
+            results: Result dict from previous transforms
+
+        Returns:
+            Updated results dict with randomized 'text' field
+        """
+        # Only randomize during training
+        if not self.training:
+            return results
+
+        # Get text prompts and ground truth labels
+        text_prompt = results.get('text', ())
+        gt_labels = results.get('gt_bboxes_labels', np.zeros(0, dtype=np.int64))
+
+        if not text_prompt or len(gt_labels) == 0:
+            return results
+
+        # Get unique GT labels for this sample
+        gt_label_set = set(gt_labels.tolist())
+
+        # Build new text prompt and mapping
+        new_text_prompt = []
+        old_to_new_mapping = {}
+
+        for old_idx, label_text in enumerate(text_prompt):
+            is_in_gt = old_idx in gt_label_set
+
+            if not is_in_gt:
+                # Label NOT in GT: randomly drop it with text_dropout_rate
+                if random.random() < self.text_dropout_rate:
+                    # Skip this label (remove from text prompt)
+                    continue
+
+            # Label is kept - decide if it should be visual-only
+            if is_in_gt and random.random() < self.visual_only_rate:
+                # Make it visual-only: extract only asterisks
+                asterisks = ''.join([c for c in label_text if c == '*'])
+                if asterisks:  # Only if there are asterisks
+                    new_label_text = asterisks
+                else:
+                    # If no asterisks, keep original (can't make it visual-only)
+                    new_label_text = label_text
+            else:
+                # Keep original label text
+                new_label_text = label_text
+
+            # Add to new prompt and create mapping
+            new_idx = len(new_text_prompt)
+            old_to_new_mapping[old_idx] = new_idx
+            new_text_prompt.append(new_label_text)
+
+        # Update results
+        results['text'] = tuple(new_text_prompt)
+
+        # Update ground truth labels to reflect new indices
+        if len(old_to_new_mapping) != len(text_prompt):
+            # Some labels were dropped, need to remap gt_labels
+            new_gt_labels = []
+            for label in gt_labels:
+                if label.item() in old_to_new_mapping:
+                    new_gt_labels.append(old_to_new_mapping[label.item()])
+            results['gt_bboxes_labels'] = np.array(new_gt_labels, dtype=np.int64)
+
+        return results
+
+    def __repr__(self) -> str:
+        repr_str = self.__class__.__name__
+        repr_str += f'(text_dropout_rate={self.text_dropout_rate}, '
+        repr_str += f'visual_only_rate={self.visual_only_rate}, '
+        repr_str += f'training={self.training})'
+        return repr_str
+
+
+@TRANSFORMS.register_module()
 class LoadManualFewShotExemplars(BaseTransform):
     """Load manually provided few-shot exemplars for inference.
 

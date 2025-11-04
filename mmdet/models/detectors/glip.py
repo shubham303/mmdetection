@@ -148,8 +148,9 @@ def create_positive_map(tokenized,
             assert beg_pos is not None and end_pos is not None
             positive_map[j, beg_pos:end_pos + 1].fill_(1)
     #TODO do we need to normalize this? considering we are using sigmoid in loss.
-    return positive_map / (positive_map.sum(-1)[:, None] + 1e-6)   #  shape = num_object_in_image x num_text tokens (256). For each object we find the tokens. 
+    #return positive_map / (positive_map.sum(-1)[:, None] + 1e-6)   #  shape = num_object_in_image x num_text tokens (256). For each object we find the tokens. 
 
+    return positive_map
 
 def create_positive_map_label_to_token(positive_map: Tensor,
                                        plus: int = 0) -> dict:
